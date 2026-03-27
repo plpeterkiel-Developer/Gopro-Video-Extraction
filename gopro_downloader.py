@@ -2,7 +2,7 @@
 """
 GoPro Cloud Downloader
 ----------------------
-Downloads all media (videos and/or photos) from your GoPro Plus cloud storage.
+Downloads all media (videos and photos) from your GoPro Plus cloud storage.
 
 Authentication uses the OAuth2 password grant flow against the GoPro API.
 The client credentials are the public credentials embedded in GoPro's own apps.
@@ -19,9 +19,8 @@ import argparse
 import json
 import os
 import sys
-import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generator, Optional
 
@@ -40,6 +39,7 @@ MEDIA_DOWNLOAD_URL = "https://api.gopro.com/media/{media_id}/download"
 
 CLIENT_ID = "71611e67ea968cfacf45e2b6936c81156fcf5dbe553a2bf2d342da1562d05f46"
 CLIENT_SECRET = "3863c9b438c07b82f39ab3eeeef9c24fefa50c6856253e3f1d37e0e3b1ead68d"
+OAUTH_SCOPE = "root root:channels public me upload media_library_beta live"
 
 MEDIA_FIELDS = (
     "captured_at,created_at,file_size,filename,id,moments_count,"
@@ -51,6 +51,12 @@ PER_PAGE = 100
 CHUNK_SIZE = 1024 * 1024  # 1 MB download chunks
 MAX_RETRIES = 4
 BACKOFF_FACTOR = 2  # seconds
+
+# Variation label priority — highest quality first
+VARIATION_PRIORITY = ["source", "baked_source", "high_res_proxy_mp4", "mp4_low"]
+
+# Extension fallbacks by media type when filename is absent
+_TYPE_EXT = {"Video": ".mp4", "Photo": ".jpg", "TimeLapse": ".jpg"}
 
 
 # ---------------------------------------------------------------------------
@@ -64,7 +70,7 @@ def build_session(token: Optional[str] = None) -> requests.Session:
         total=MAX_RETRIES,
         backoff_factor=BACKOFF_FACTOR,
         status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET", "POST"],
+        allowed_methods=["GET", "POST", "HEAD"],
     )
     adapter = HTTPAdapter(max_retries=retry)
     session.mount("https://", adapter)
@@ -86,17 +92,22 @@ def authenticate(username: str, password: str) -> dict:
     """
     Perform OAuth2 password grant and return the full token response dict.
     Keys include: access_token, refresh_token, expires_in, token_type.
+
+    Uses application/x-www-form-urlencoded as required by the OAuth2 spec
+    and confirmed by all known working GoPro cloud client implementations.
     """
     session = build_session()
     payload = {
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
         "grant_type": "password",
+        "scope": OAUTH_SCOPE,
         "username": username,
         "password": password,
     }
     print("Authenticating with GoPro cloud...")
-    response = session.post(TOKEN_URL, json=payload, timeout=30)
+    # OAuth2 spec requires application/x-www-form-urlencoded — use data=, not json=
+    response = session.post(TOKEN_URL, data=payload, timeout=30)
 
     if response.status_code == 401:
         sys.exit("Authentication failed: invalid username or password.")
@@ -109,22 +120,53 @@ def authenticate(username: str, password: str) -> dict:
     if "access_token" not in token_data:
         sys.exit(f"Unexpected token response: {token_data}")
 
+    # Record when the token was obtained so we can refresh proactively
+    token_data["_obtained_at"] = datetime.now(timezone.utc).isoformat()
     print("Authentication successful.")
     return token_data
 
 
-def refresh_token(refresh_tok: str) -> dict:
-    """Use a refresh token to obtain a new access token."""
+def refresh_access_token(token_data: dict) -> dict:
+    """Exchange a refresh token for a new access token."""
     session = build_session()
     payload = {
         "client_id": CLIENT_ID,
         "client_secret": CLIENT_SECRET,
         "grant_type": "refresh_token",
-        "refresh_token": refresh_tok,
+        "refresh_token": token_data["refresh_token"],
     }
-    response = session.post(TOKEN_URL, json=payload, timeout=30)
+    response = session.post(TOKEN_URL, data=payload, timeout=30)
     response.raise_for_status()
-    return response.json()
+    new_data = response.json()
+    new_data["_obtained_at"] = datetime.now(timezone.utc).isoformat()
+    return new_data
+
+
+def token_is_expiring(token_data: dict, margin_seconds: int = 300) -> bool:
+    """Return True if the token will expire within `margin_seconds`."""
+    obtained_at_str = token_data.get("_obtained_at")
+    expires_in = token_data.get("expires_in")
+    if not obtained_at_str or not expires_in:
+        return False
+    obtained_at = datetime.fromisoformat(obtained_at_str)
+    age = (datetime.now(timezone.utc) - obtained_at).total_seconds()
+    return age >= (expires_in - margin_seconds)
+
+
+def ensure_fresh_token(token_data: dict, session: requests.Session) -> dict:
+    """
+    Refresh the token if it is close to expiry, updating the session headers
+    in-place. Returns the (possibly refreshed) token_data dict.
+    """
+    if token_data.get("refresh_token") and token_is_expiring(token_data):
+        print("Access token expiring soon — refreshing...")
+        try:
+            token_data = refresh_access_token(token_data)
+            session.headers["Authorization"] = f"Bearer {token_data['access_token']}"
+            print("Token refreshed.")
+        except requests.RequestException as exc:
+            print(f"[WARN] Token refresh failed: {exc}. Continuing with existing token.")
+    return token_data
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +178,7 @@ def iter_media(
     media_type: Optional[str] = None,
     date_from: Optional[str] = None,
     date_to: Optional[str] = None,
+    token_data: Optional[dict] = None,
 ) -> Generator[dict, None, None]:
     """
     Yield every media item from GoPro cloud, handling pagination automatically.
@@ -145,16 +188,23 @@ def iter_media(
         media_type: "Video", "Photo", or None for all.
         date_from:  ISO date string "YYYY-MM-DD" (inclusive lower bound on captured_at).
         date_to:    ISO date string "YYYY-MM-DD" (inclusive upper bound on captured_at).
+        token_data: Token dict for proactive refresh during long listings.
     """
     page = 1
     total_pages = None
 
     while True:
+        # Refresh token proactively before each page request
+        if token_data:
+            token_data = ensure_fresh_token(token_data, session)
+
         params = {
             "fields": MEDIA_FIELDS,
             "order_by": "captured_at",
             "per_page": PER_PAGE,
             "page": page,
+            # Only fetch media that is fully processed and ready to view/download
+            "processing_states": "ready",
         }
         if media_type:
             params["type"] = media_type
@@ -171,7 +221,7 @@ def iter_media(
 
         items = data.get("_embedded", {}).get("media", [])
         for item in items:
-            # Apply optional date filters client-side
+            # Apply optional date filters client-side (the API has no server-side date params)
             if date_from or date_to:
                 captured = item.get("captured_at", "")
                 if captured:
@@ -191,10 +241,15 @@ def iter_media(
 # Download helpers
 # ---------------------------------------------------------------------------
 
-def get_source_url(session: requests.Session, media_id: str) -> Optional[str]:
+def get_download_urls(session: requests.Session, media_id: str) -> Optional[tuple[str, str]]:
     """
-    Fetch the pre-signed source download URL for a media item.
-    Prefers the "source" quality variation; falls back to the first available.
+    Fetch the (get_url, head_url) for the best available source variation.
+
+    The GoPro API returns a separate `head` field alongside `url` for each
+    variation. The `head` URL is the correct one to use for HEAD requests
+    (file size checks / resume support) and differs from the GET URL.
+
+    Returns None if no downloadable URL is found.
     """
     url = MEDIA_DOWNLOAD_URL.format(media_id=media_id)
     try:
@@ -205,54 +260,68 @@ def get_source_url(session: requests.Session, media_id: str) -> Optional[str]:
         return None
 
     embedded = response.json().get("_embedded", {})
-
-    # Try variations first — prefer label "source"
     variations = embedded.get("variations", [])
-    if variations:
-        source = next((v for v in variations if v.get("label") == "source"), None)
-        if source and source.get("url"):
-            return source["url"]
-        # Fall back to any variation that has a URL
-        for v in variations:
-            if v.get("url"):
-                return v["url"]
 
-    # Fall back to files list
+    # Select the best variation by priority label
+    selected = None
+    for label in VARIATION_PRIORITY:
+        selected = next((v for v in variations if v.get("label") == label), None)
+        if selected:
+            break
+
+    # Fall back to any variation with a URL
+    if not selected:
+        selected = next((v for v in variations if v.get("url")), None)
+
+    if selected:
+        get_url = selected.get("url", "")
+        head_url = selected.get("head", get_url)  # fall back to get_url if head absent
+        if get_url:
+            return get_url, head_url
+
+    # Last resort: use the files list
     files = embedded.get("files", [])
-    if files and files[0].get("url"):
-        return files[0]["url"]
+    if files:
+        get_url = files[0].get("url", "")
+        head_url = files[0].get("head", get_url)
+        if get_url:
+            return get_url, head_url
 
     return None
 
 
 def download_file(
-    download_url: str,
+    get_url: str,
+    head_url: str,
     dest_path: Path,
     desc: str = "",
-    session: Optional[requests.Session] = None,
 ) -> bool:
     """
     Stream-download a file to dest_path.
     Returns True on success, False on failure.
-    Skips if the file already exists with the expected size (resume support).
-    """
-    # Pre-signed S3 URLs don't need auth headers — use a bare session
-    dl_session = session or requests.Session()
 
+    Uses `head_url` (the dedicated HEAD endpoint from the API response) to
+    check the remote file size and support resuming partial downloads.
+    Pre-signed S3 URLs do not require auth headers.
+    """
+    dl_session = build_session()  # no auth needed for pre-signed URLs
+
+    # Use the dedicated head_url to get the remote file size
+    remote_size = 0
     try:
-        head = dl_session.head(download_url, timeout=15, allow_redirects=True)
+        head = dl_session.head(head_url, timeout=15, allow_redirects=True)
         remote_size = int(head.headers.get("Content-Length", 0))
     except requests.RequestException:
-        remote_size = 0
+        pass  # proceed without size info
 
     # Skip if already fully downloaded
     if dest_path.exists() and remote_size and dest_path.stat().st_size == remote_size:
-        return True  # already complete
+        return True  # already complete, nothing to do
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
 
-    # Resume partial download if the server supports Range requests
+    # Resume a partial download if the server supports Range requests
     resume_pos = 0
     if tmp_path.exists():
         resume_pos = tmp_path.stat().st_size
@@ -262,11 +331,9 @@ def download_file(
         headers["Range"] = f"bytes={resume_pos}-"
 
     try:
-        response = dl_session.get(
-            download_url, headers=headers, stream=True, timeout=60
-        )
+        response = dl_session.get(get_url, headers=headers, stream=True, timeout=60)
         if response.status_code == 416:
-            # Range not satisfiable — file already complete on disk
+            # Range not satisfiable — .part file is already the full file
             tmp_path.rename(dest_path)
             return True
         response.raise_for_status()
@@ -300,8 +367,17 @@ def download_file(
 # Core download logic
 # ---------------------------------------------------------------------------
 
+def _fallback_filename(item: dict) -> str:
+    """Build a filename from media ID + type when the API provides no filename."""
+    media_id = item["id"]
+    media_type = item.get("type", "")
+    ext = _TYPE_EXT.get(media_type, ".bin")
+    return f"{media_id}{ext}"
+
+
 def download_all(
     session: requests.Session,
+    token_data: dict,
     output_dir: Path,
     media_type: Optional[str],
     date_from: Optional[str],
@@ -312,9 +388,8 @@ def download_all(
     """Enumerate all media and download each item."""
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # Collect all media items first so we can show a proper progress bar
     print("Fetching media list from GoPro cloud...")
-    items = list(iter_media(session, media_type, date_from, date_to))
+    items = list(iter_media(session, media_type, date_from, date_to, token_data))
 
     if not items:
         print("No media found matching the given filters.")
@@ -325,7 +400,8 @@ def download_all(
     if dry_run:
         print("[Dry-run] Files that would be downloaded:")
         for item in items:
-            print(f"  {item.get('filename', item['id'])}  ({item.get('type', '?')})")
+            name = item.get("filename") or _fallback_filename(item)
+            print(f"  {name}  ({item.get('type', '?')})")
         return
 
     skipped = 0
@@ -335,28 +411,30 @@ def download_all(
     def process_item(item: dict) -> tuple[str, bool, bool]:
         """Returns (filename, was_skipped, success)."""
         media_id = item["id"]
-        filename = item.get("filename") or f"{media_id}.bin"
+        filename = item.get("filename") or _fallback_filename(item)
 
-        # Organise into subdirectories by capture date
+        # Organise into subdirectories by capture month
         captured = item.get("captured_at", "")
         date_prefix = captured[:7] if captured else "unknown"  # "YYYY-MM"
         dest_path = output_dir / date_prefix / filename
 
-        # Skip if already fully present (conservative: by filename only if size unknown)
-        if dest_path.exists() and dest_path.stat().st_size > 0:
-            # Will be double-checked inside download_file against remote size
-            pass
+        # Fast-path skip: if the file exists and its size matches what we know from
+        # the media index, we can skip the download-info API call entirely.
+        known_size = item.get("file_size", 0)
+        if dest_path.exists() and known_size and dest_path.stat().st_size == known_size:
+            return filename, True, True
 
-        source_url = get_source_url(session, media_id)
-        if not source_url:
+        # Refresh token before the download-info call if needed
+        ensure_fresh_token(token_data, session)
+
+        urls = get_download_urls(session, media_id)
+        if not urls:
             return filename, False, False
 
-        # Pre-signed S3 URLs don't need auth headers
-        bare_session = build_session()
-        success = download_file(bare_session, dest_path, desc=filename)
+        get_url, head_url = urls
+        success = download_file(get_url, head_url, dest_path, desc=filename)
         return filename, False, success
 
-    # Use wait=False so we can update tqdm while futures complete
     with tqdm(total=len(items), unit="file", desc="Overall progress") as overall_bar:
         if workers == 1:
             for item in items:
@@ -473,14 +551,12 @@ def validate_date(value: Optional[str], name: str) -> None:
 def main() -> None:
     args = parse_args()
 
-    # Resolve credentials from args or environment variables
     username = args.username or os.environ.get("GOPRO_USERNAME")
     password = args.password or os.environ.get("GOPRO_PASSWORD")
 
     validate_date(args.date_from, "--date-from")
     validate_date(args.date_to, "--date-to")
 
-    # Authenticate
     if args.load_token:
         with open(args.load_token) as fh:
             token_data = json.load(fh)
@@ -498,13 +574,12 @@ def main() -> None:
             json.dump(token_data, fh, indent=2)
         print(f"Token saved to {args.save_token}")
 
-    access_token = token_data["access_token"]
-    session = build_session(token=access_token)
-
+    session = build_session(token=token_data["access_token"])
     media_type = None if args.media_type == "All" else args.media_type
 
     download_all(
         session=session,
+        token_data=token_data,
         output_dir=Path(args.output),
         media_type=media_type,
         date_from=args.date_from,
